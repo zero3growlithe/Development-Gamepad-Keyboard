@@ -331,6 +331,24 @@ console closes on exit and flashing output reads as a crashed uninstaller.
 Removing the driver needs a reboot to unload it; the app falls back to
 SendInput on its own once the toggle is off.
 
+## Tooling: turning the GameInput service off (2026-12-01)
+
+`Tools/GameInputServices.ps1` - `-Action Disable | Enable | Status`, optional `-IncludeXboxGip`,
+`-FallbackStartType`, supports `-WhatIf`. The three `.bat` files next to it only self-elevate and call it.
+Design rules worth keeping:
+- **Backup before mutating**: the original `StartType`/`Status` per service is written ONCE to
+  `%ProgramData%\GameInputToggle\backup.json`, and `Enable` restores *that* value (a `Manual` service goes
+  back to `Manual`, never silently to `Automatic`). Every change is appended to `actions.log`.
+- **Verify after writing**: `Set-Service -StartupType Disabled` is followed by re-reading `Get-Service` and
+  printing `[ok]`/`[FAILED]` - a green-looking call is not a changed service. The run ends with either
+  "Done" or "Finished WITH ERRORS: N".
+- **Read-only path needs no admin**: `-Action Status` avoids elevation entirely, so double-clicking the status
+  bat is safe. `Disable`/`Enable` bail out with an explicit `[ERROR] ... elevated` message when not elevated.
+- **Service names are matched with `Get-Service -ErrorAction SilentlyContinue`** because the set differs per
+  Windows build; a missing service is `[skip]`, not a failure.
+- `.ps1` is UTF-8 **with BOM** and CRLF (Windows PowerShell 5.1 mangles unmarked UTF-8), the bats are plain
+  CRLF and stay ASCII-only.
+
 ## Legacy joystick fallback — GameInput service outages (2026-10-27)
 
 Field case: `controllers changed: 0` in crash.log, no `poll error:`, xinput slots all

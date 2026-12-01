@@ -218,7 +218,7 @@ Reading it:
 
 ## Limitations (Windows shell)
 
-- Windows 11 Game Bar / GameDVR can consume gamepad input at shell level (Explorer navigation, guide button) — the app cannot block this without a driver. **Do NOT disable the `GameInputSvc` service to stop it**: on Windows 11 24H2+ `Windows.Gaming.Input` is served by that service, so disabling it makes every WGI-based app (this one included) enumerate zero controllers *and* kills shell gamepad navigation. Turn off the Game Bar / GameDVR / Xbox-mode / Guide toggles instead. If the service must stay disabled, the app still works through the legacy joystick fallback (see Hardware support) — slower, with a heuristic button/axis map.
+- Windows 11 Game Bar / GameDVR can consume gamepad input at shell level (Explorer navigation, guide button) — the app cannot block this without a driver. Turning off the Game Bar / GameDVR / Xbox-mode / Guide toggles is the gentler fix. The heavier hammer is disabling the service itself: on Windows 11 24H2+ `Windows.Gaming.Input` is served by `GameInputSvc`, so disabling it makes every WGI-based app enumerate zero controllers *and* stops shell gamepad navigation — which is exactly what some users want, and this app keeps working through the legacy joystick fallback (see Hardware support). `Tools/GameInputServices.ps1` (plus the `Disable-GameInput.bat` / `Enable-GameInput.bat` / `Show-GameInputStatus.bat` wrappers) does that with a recorded backup and a one-command restore; see `Tools/GameInput-README.md`.
 - The gamepad's native HID input to Explorer (gamepad UI navigation) cannot be suppressed without a driver-level solution (e.g. HidHide).
 
 ---
