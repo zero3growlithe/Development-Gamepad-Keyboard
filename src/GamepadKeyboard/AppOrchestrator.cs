@@ -222,14 +222,8 @@ namespace GamepadKeyboard
         {
             try
             {
-                string directory = System.IO.Path.GetDirectoryName(Settings.AppSettings.FilePath) ?? "";
-                if (string.IsNullOrEmpty(directory) || !System.IO.Directory.Exists(directory))
-                {
-                    directory = System.IO.Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                        "DevelopmentGamepadKeyboard");
-                    System.IO.Directory.CreateDirectory(directory);
-                }
+                string directory = Settings.ConfigLocationService.CurrentFolder;
+                System.IO.Directory.CreateDirectory(directory);
                 System.Diagnostics.Process.Start(
                     new System.Diagnostics.ProcessStartInfo
                     {

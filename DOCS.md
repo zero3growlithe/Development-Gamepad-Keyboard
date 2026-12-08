@@ -6,7 +6,7 @@
 - Stack: C# / .NET 8 + WPF, code-only (no XAML files), SendInput P/Invoke
 - Runs **without admin rights** (asInvoker); optional admin mode via Task Scheduler
 - CI: GitHub Actions build + win-x64 artifact on every push
-- Config: `%APPDATA%\DevelopmentGamepadKeyboard\settings.json` (auto-created; delete to re-default)
+- Config: `%APPDATA%\DevelopmentGamepadKeyboard\settings.json` (auto-created; delete to re-default). The folder itself is changeable — see **Configuration folder** below.
 
 ---
 
@@ -89,6 +89,7 @@ Overlay position/scale persists globally (OverlayLeft/Top/Scale) with a 2 s debo
 Tray → **Settings…**:
 
 - Key spacing, overlay scale/position, mouse speed + boost, scroll speed, **stick deadzone (0.000–0.5, default 0.005, live-applied)**, legend settings, startup options (run on startup, admin launch), profile toast timing.
+- **Interface & startup → Configuration folder**: read-only path + **Browse…**; see **Configuration folder** below.
 - Buttons to open the three editors below.
 
 ### Gamepad bindings editor (keyboard mode / mouse mode — separate windows)
@@ -222,6 +223,17 @@ Reading it:
 - The gamepad's native HID input to Explorer (gamepad UI navigation) cannot be suppressed without a driver-level solution (e.g. HidHide).
 
 ---
+
+## Configuration folder
+
+`settings.json`, `crash.log` and the HidHide recovery journal live in one **configuration folder**. It defaults to `%APPDATA%\DevelopmentGamepadKeyboard` and can be moved (e.g. to a portable/OneDrive folder) in **Settings → Interface & startup → Configuration folder → Browse…**, then **OK**.
+
+- The chosen folder is remembered in `%APPDATA%\DevelopmentGamepadKeyboard\config-location.txt` (one absolute path). It is **not** stored in `settings.json` — that file would live in the folder it names, so the pointer file is the single source of truth.
+- On a change the app asks: **Yes** = copy the current `settings.json` and the other files into the new folder, **No** = start there with fresh default settings, **Cancel** = keep everything as it is. If the target already contains a `settings.json`, it asks separately before replacing it (and warns when you pick "No" there — that file would be loaded, not the defaults).
+- After a change the app writes the pointer and **restarts itself** (single-instance mutex released, new process started from the same exe). A cancelled or refused change never restarts anything.
+- The folder must be creatable and writable — the app proves it by writing a probe file and deleting it, and refuses with the reason otherwise.
+- Deleting `config-location.txt` (or the folder it points at) returns the app to the default location on the next launch.
+- `crash.log` records the move (`config location: moving from … to …` and `config location: now … (migrated N file(s) …)`) and every launch logs `config folder: …`.
 
 ## Settings.json notes (migration)
 

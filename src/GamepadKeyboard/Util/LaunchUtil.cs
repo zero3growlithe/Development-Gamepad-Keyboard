@@ -39,6 +39,27 @@ namespace GamepadKeyboard.Util
             catch { return false; /* user cancelled UAC */ }
         }
 
+        /// <summary>Starts a fresh copy of this exe from the same path with no
+        /// extra arguments — the configuration folder changed and the new
+        /// process must resolve it from the pointer file. Returns false when
+        /// the process could not be started.</summary>
+        public static bool StartNewInstance()
+        {
+            string? exe = Environment.ProcessPath;
+            if (string.IsNullOrEmpty(exe)) return false;
+            try
+            {
+                string? directory = Path.GetDirectoryName(exe);
+                return Process.Start(new ProcessStartInfo
+                {
+                    FileName = exe,
+                    UseShellExecute = true,
+                    WorkingDirectory = string.IsNullOrEmpty(directory) ? string.Empty : directory
+                }) != null;
+            }
+            catch { return false; }
+        }
+
         public static void RestartAsUser()
         {
             var exe = Environment.ProcessPath;

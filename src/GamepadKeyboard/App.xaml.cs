@@ -9,7 +9,8 @@ namespace GamepadKeyboard
     /// <summary>
     /// Application entry point. Code-behind only (no StartupUri), so we fully
     /// control lifetime: single instance, tray, overlays, gamepad polling.
-    /// Any startup crash is logged to %APPDATA%\DevelopmentGamepadKeyboard\crash.log.
+    /// Any startup crash is logged to crash.log in the configuration folder
+    /// (Settings/ConfigLocationService, default %APPDATA%\DevelopmentGamepadKeyboard).
     /// </summary>
     public partial class App : Application
     {
@@ -50,6 +51,7 @@ namespace GamepadKeyboard
 
             Log("=== launch ===");
             Log(DescribeBuild());
+            Log("config folder: " + Settings.ConfigLocationService.CurrentFolder);
 
             // UIAccess is what puts our windows above the Start menu, and Windows grants
             // it only to a signed exe in a secure location started WITHOUT elevation.
@@ -103,14 +105,37 @@ namespace GamepadKeyboard
         {
             try
             {
-                string dir = System.IO.Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                    "DevelopmentGamepadKeyboard");
-                System.IO.Directory.CreateDirectory(dir);
-                File.AppendAllText(System.IO.Path.Combine(dir, "crash.log"),
+                string path = Settings.ConfigLocationService.CrashLogFilePath;
+                System.IO.Directory.CreateDirectory(Settings.ConfigLocationService.CurrentFolder);
+                File.AppendAllText(path,
                     DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + message + Environment.NewLine);
             }
             catch { /* logging must never crash the app */ }
+        }
+
+        /// <summary>
+        /// Restarts the app after the configuration folder changed. The new
+        /// process must find the single-instance mutex free, so it is released
+        /// first, together with settings writes (the new folder owns its own
+        /// settings.json); the current instance then exits through the normal
+        /// shutdown path. Returns false when the new process could not start —
+        /// the app keeps running and the caller reports it.
+        /// </summary>
+        internal static bool RestartForConfigLocation(string folder)
+        {
+            Settings.AppSettings.SuspendDiskWrites();
+            _singleInstanceMutex?.Dispose();
+            _singleInstanceMutex = null;
+            if (!Util.LaunchUtil.StartNewInstance())
+            {
+                Settings.AppSettings.ResumeDiskWrites();
+                Log("config location: the app could not restart automatically for " + folder +
+                    " - start it again to use the new folder");
+                return false;
+            }
+            Log("config location: restarting for " + folder);
+            Current?.Shutdown();
+            return true;
         }
 
         /// <summary>

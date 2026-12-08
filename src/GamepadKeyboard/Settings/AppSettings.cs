@@ -12,6 +12,7 @@ namespace GamepadKeyboard.Settings
         public static AppSettings Instance { get; private set; } = new();
         private static readonly object SaveLock = new();
         private static string? _lastSavedJson;
+        private static bool _diskWritesSuspended;
 
         public int SettingsVersion { get; set; } = 5;
 
@@ -107,15 +108,16 @@ namespace GamepadKeyboard.Settings
         public StickPointsProfile StickPointsProfile =>
             StickPointsProfiles.Count == 0 ? new StickPointsProfile() : StickPointsProfiles[Math.Clamp(ActiveStickPointsProfile, 0, StickPointsProfiles.Count - 1)];
 
+        /// <summary>settings.json inside the resolved configuration folder. The
+        /// folder itself is owned by ConfigLocationService — the user can move
+        /// it, so nothing here may cache it.</summary>
         public static string FilePath
         {
             get
             {
-                string dir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                    "DevelopmentGamepadKeyboard");
-                Directory.CreateDirectory(dir);
-                return Path.Combine(dir, "settings.json");
+                string path = ConfigLocationService.SettingsFilePath;
+                Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ConfigLocationService.DefaultFolder);
+                return path;
             }
         }
 
@@ -160,6 +162,10 @@ namespace GamepadKeyboard.Settings
         {
             lock (SaveLock)
             {
+                // A restart into a different configuration folder owns the new
+                // folder: this process must not write its old in-memory settings
+                // over a settings.json the user chose to keep or to start fresh.
+                if (_diskWritesSuspended) return;
                 try
                 {
                     string json = JsonSerializer.Serialize(Instance, JsonOpts);
@@ -168,6 +174,26 @@ namespace GamepadKeyboard.Settings
                     _lastSavedJson = json;
                 }
                 catch { /* non-fatal */ }
+            }
+        }
+
+        /// <summary>Stops this process from writing settings.json — used right
+        /// before a restart into a different configuration folder.</summary>
+        public static void SuspendDiskWrites()
+        {
+            lock (SaveLock)
+            {
+                _diskWritesSuspended = true;
+            }
+        }
+
+        /// <summary>Re-enables settings.json writes when the restart could not
+        /// happen and this instance keeps running.</summary>
+        public static void ResumeDiskWrites()
+        {
+            lock (SaveLock)
+            {
+                _diskWritesSuspended = false;
             }
         }
 

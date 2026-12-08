@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
@@ -98,6 +99,14 @@ namespace GamepadKeyboard.UI
         private readonly CheckBox _hidHideSession = new() { Content = "Reserve selected controllers while input is enabled" };
         private readonly CheckBox _hidHideLegacy = new() { Content = "Allow legacy persistent-list fallback when session claims are unsupported" };
         private readonly TextBlock _hidHideSelection = new() { VerticalAlignment = VerticalAlignment.Center };
+        private readonly TextBox _configFolder = new()
+        {
+            IsReadOnly = true,
+            IsReadOnlyCaretVisible = false,
+            VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = "Folder that holds settings.json, crash.log and the HidHide recovery journal."
+        };
+        private string _pendingConfigFolder = string.Empty;
         private List<string> _hidHidePaths = new();
         private readonly List<Action> _numericValidators = new();
         private readonly Dictionary<string, Slider> _keyMapsSliders = new();
@@ -151,6 +160,8 @@ namespace GamepadKeyboard.UI
             _hidHideLegacy.IsChecked = s.HidHideLegacyFallbackEnabled;
             _hidHidePaths = s.HidHideDeviceInstancePaths.ToList();
             UpdateHidHideSelectionText();
+            _pendingConfigFolder = Settings.ConfigLocationService.CurrentFolder;
+            _configFolder.Text = _pendingConfigFolder;
 
             ConfigureNumericValidation(_spacing, value => value >= 0, "0.#");
             ConfigureNumericValidation(_keyboardMoveSpeed, value => value > 0, "0.#");
@@ -225,7 +236,8 @@ namespace GamepadKeyboard.UI
                     ("", _toastPermanent),
                     ("", _startMouse),
                     ("", _runAdmin),
-                    ("", _startup))
+                    ("", _startup),
+                    ("Configuration folder:", MakeConfigFolderRow()))
             });
             tabs.Items.Add(new TabItem
             {
@@ -248,7 +260,15 @@ namespace GamepadKeyboard.UI
                 Margin = new Thickness(0, 12, 0, 0)
             };
             var ok = new Button { Content = "OK", Padding = new Thickness(16, 4, 16, 4), Margin = new Thickness(0, 0, 8, 0) };
-            ok.Click += (_, __) => { Save(); _keyMapsSettingsSavedExplicitly = true; Close(); };
+            ok.Click += (_, __) =>
+            {
+                Save();
+                _keyMapsSettingsSavedExplicitly = true;
+                if (!ApplyConfigFolderChange())
+                {
+                    Close();
+                }
+            };
             var cancel = new Button { Content = "Cancel", Padding = new Thickness(16, 4, 16, 4) };
             cancel.Click += (_, __) => Close();   // OnClosed restores the pre-open layout
             buttons.Children.Add(ok);
@@ -301,6 +321,164 @@ namespace GamepadKeyboard.UI
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
             };
+        }
+
+        // ── Configuration folder ──────────────────────────────────────────
+        // The location lives in the pointer file (Settings/ConfigLocationService),
+        // never in settings.json — that file sits in the folder it would name.
+        // A change is applied on OK only: Cancel and closing the window leave
+        // the folder untouched.
+
+        /// <summary>Read-only path + "Browse…" — WPF has no folder dialog, so the
+        /// picker is WinForms' FolderBrowserDialog (the project already enables
+        /// UseWindowsForms).</summary>
+        private FrameworkElement MakeConfigFolderRow()
+        {
+            Button browse = new()
+            {
+                Content = "Browse…",
+                Padding = new Thickness(10, 3, 10, 3),
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            browse.Click += (_, __) => BrowseConfigFolder();
+
+            DockPanel panel = new();
+            DockPanel.SetDock(browse, Dock.Right);
+            panel.Children.Add(browse);
+            panel.Children.Add(_configFolder);
+            return panel;
+        }
+
+        private void BrowseConfigFolder()
+        {
+            using System.Windows.Forms.FolderBrowserDialog dialog = new()
+            {
+                Description = "Choose the folder that should hold settings.json and crash.log",
+                UseDescriptionForTitle = true,
+                ShowNewFolderButton = true,
+                SelectedPath = Settings.ConfigLocationService.CurrentFolder
+            };
+            if (dialog.ShowDialog() != System.Windows.Forms.DialogResult.OK)
+            {
+                return;
+            }
+            string folder = dialog.SelectedPath;
+            if (string.Equals(
+                    Path.TrimEndingDirectorySeparator(folder),
+                    Path.TrimEndingDirectorySeparator(_pendingConfigFolder),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+            if (!Settings.ConfigLocationService.TryPrepareFolder(folder, out string problem))
+            {
+                MessageBox.Show(this,
+                    "This folder cannot be used for the configuration:\n\n" + problem,
+                    "Configuration folder", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            _pendingConfigFolder = folder;
+            _configFolder.Text = folder;
+        }
+
+        /// <summary>
+        /// Applies a changed configuration folder: Yes = migrate the files and
+        /// restart, No = restart with an empty (fresh) folder, Cancel = nothing
+        /// at all. Returns true when the window must stay open (the move was
+        /// cancelled or refused); a committed move closes the window and exits
+        /// this instance through App.RestartForConfigLocation.
+        /// </summary>
+        private bool ApplyConfigFolderChange()
+        {
+            string oldFolder = Settings.ConfigLocationService.CurrentFolder;
+            string newFolder = _pendingConfigFolder;
+            if (string.Equals(
+                    Path.TrimEndingDirectorySeparator(oldFolder),
+                    Path.TrimEndingDirectorySeparator(newFolder),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            MessageBoxResult choice = MessageBox.Show(this,
+                "Use this folder for the configuration?\n\n" + newFolder + "\n\n" +
+                "Yes — copy settings.json and the other files there, then restart.\n" +
+                "No — start there with fresh default settings.\n" +
+                "Cancel — keep the current folder (" + oldFolder + ").",
+                "Configuration folder", MessageBoxButton.YesNoCancel, MessageBoxImage.Question,
+                MessageBoxResult.Cancel);
+            if (choice == MessageBoxResult.Cancel)
+            {
+                ResetPendingConfigFolder(oldFolder);
+                return true;
+            }
+
+            string targetSettingsPath = Path.Combine(newFolder, Settings.ConfigLocationService.SettingsFileName);
+            bool migrate = choice == MessageBoxResult.Yes;
+            bool overwriteSettings = false;
+            if (migrate && File.Exists(targetSettingsPath))
+            {
+                // Never replace a settings.json that is already there without a
+                // second, explicit yes.
+                overwriteSettings = MessageBox.Show(this,
+                    "The selected folder already contains a settings.json.\n\n" +
+                    "Yes — replace it with the settings of the current folder.\n" +
+                    "No — keep the file that is already there.",
+                    "Configuration folder", MessageBoxButton.YesNo, MessageBoxImage.Warning,
+                    MessageBoxResult.No) == MessageBoxResult.Yes;
+            }
+            if (!migrate && File.Exists(targetSettingsPath))
+            {
+                // "Fresh settings" is only honest when there is nothing to load.
+                MessageBoxResult continueWithExisting = MessageBox.Show(this,
+                    "The selected folder already contains a settings.json, so the app will start " +
+                    "with THOSE settings instead of fresh defaults.\n\nContinue?",
+                    "Configuration folder", MessageBoxButton.YesNo, MessageBoxImage.Information,
+                    MessageBoxResult.No);
+                if (continueWithExisting != MessageBoxResult.Yes)
+                {
+                    ResetPendingConfigFolder(oldFolder);
+                    return true;
+                }
+            }
+
+            // Migration copies the FILE — make sure it matches what the window shows.
+            Settings.AppSettings.Save();
+            App.Log("config location: moving from " + oldFolder + " to " + newFolder +
+                (migrate ? " (migrating files)" : " (fresh settings)"));
+            string migrationResult = migrate
+                ? Settings.ConfigLocationService.CopyFolderContents(oldFolder, newFolder, overwriteSettings)
+                : "no files copied (fresh settings requested)";
+            if (!Settings.ConfigLocationService.TrySetCurrentFolder(newFolder, out string pointerProblem))
+            {
+                MessageBox.Show(this,
+                    "The new folder could not be remembered as the configuration location:\n\n" +
+                    pointerProblem + "\n\nThe app keeps using " + oldFolder + ".",
+                    "Configuration folder", MessageBoxButton.OK, MessageBoxImage.Warning);
+                ResetPendingConfigFolder(oldFolder);
+                return true;
+            }
+            // Runs after the pointer write, so this line lands in the NEW folder's log.
+            App.Log("config location: now " + Settings.ConfigLocationService.CurrentFolder +
+                " (" + migrationResult + ")");
+
+            Close();
+            if (!App.RestartForConfigLocation(newFolder))
+            {
+                MessageBox.Show(
+                    "The configuration folder is now:\n\n" + newFolder + "\n\n" +
+                    "The app could not restart automatically — start Development Gamepad Keyboard " +
+                    "again to use it.",
+                    "Configuration folder", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            return true;
+        }
+
+        private void ResetPendingConfigFolder(string folder)
+        {
+            _pendingConfigFolder = folder;
+            _configFolder.Text = folder;
         }
 
         /// <summary>Diagnostics line under the Interception toggle: keeps

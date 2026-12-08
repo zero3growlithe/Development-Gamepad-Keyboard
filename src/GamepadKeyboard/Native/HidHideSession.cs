@@ -356,8 +356,7 @@ namespace GamepadKeyboard.Native
         }
 
         private static string LegacyJournalPath => Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "DevelopmentGamepadKeyboard", "hidhide-legacy-recovery.json");
+            Settings.ConfigLocationService.CurrentFolder, "hidhide-legacy-recovery.json");
 
         private string LegacyReleaseGuidance() => _mode == ReservationMode.Legacy
             ? " Legacy cleanup remains journaled and will be retried on the next app launch."
