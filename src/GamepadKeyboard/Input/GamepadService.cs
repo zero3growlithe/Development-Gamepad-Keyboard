@@ -29,6 +29,24 @@ namespace GamepadKeyboard.Input
         private DateTime _lastUnfocusedProbe = DateTime.MinValue;  // ground-truth probe cadence
         private int _unfocusedProbeBudget = 90;              // cap probe lines per session
 
+        // ── Stick center calibration (resting-offset compensation) ─────────────
+        // See Input/StickCenter.cs: every reactivation (pad appeared, input
+        // enabled, input source changed) re-measures where the sticks rest and
+        // subtracts that offset, so a pad that reconnects off-center (or was
+        // bumped while it was being switched off) cannot keep the cursor drifting.
+        private readonly StickCenter _stickCenter = new();
+        private string _lastDeviceSource = "";
+        private string _lastDeviceName = "";
+        private bool _lastInputEnabled;
+        private bool _deviceAbsent = true;
+
+        // XInput slot labels are constant strings: building "XInput slot " + i per
+        // tick allocated a string on every poll while XInput carried the input.
+        private static readonly string[] XInputSlotNames =
+        {
+            "XInput slot 0", "XInput slot 1", "XInput slot 2", "XInput slot 3"
+        };
+
         // ── Legacy joystick fallback (winmm/DirectInput) — the LAST reading source.
         // Windows.Gaming.Input enumerates nothing when the GameInput service is
         // stopped/disabled (Win11 24H2+ WGI is GameInput-backed), while the layer
@@ -48,8 +66,10 @@ namespace GamepadKeyboard.Input
 
         public GamepadService()
         {
-            // Dedicated thread avoids UI stalls. Normal priority is sufficient and
-            // avoids competing with foreground applications while input is disabled.
+            // Dedicated thread avoids UI stalls. Normal priority while input is
+            // disabled (the pad belongs to a game then); the loop raises itself to
+            // AboveNormal while input is enabled so a busy foreground app cannot
+            // starve the 250 Hz cadence and make the cursor stutter.
             _pollThread = new System.Threading.Thread(PollLoop)
             {
                 IsBackground = true,
@@ -62,6 +82,7 @@ namespace GamepadKeyboard.Input
         private void PollLoop()
         {
             bool highResolution = false;
+            long nextDeadline = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
                 while (!_stop)
@@ -76,13 +97,61 @@ namespace GamepadKeyboard.Input
                             highResolution = active;
                         }
                         catch { }
+                        if (active)
+                        {
+                            ApplySchedulingForActiveInput();
+                        }
+                        try
+                        {
+                            _pollThread.Priority = active
+                                ? System.Threading.ThreadPriority.AboveNormal
+                                : System.Threading.ThreadPriority.Normal;
+                        }
+                        catch { }
                     }
 
                     Poll(null);
-                    int interval = active
-                        ? Math.Max(1, 1000 / Math.Max(1, PollHz))
-                        : 16;
-                    System.Threading.Thread.Sleep(interval);
+
+                    // Deadline pacing. Sleeping "interval" AFTER the work made every
+                    // tick as long as the work took plus the sleep, so a 4 ms tick
+                    // silently became 6-9 ms and the cadence (and with it the cursor
+                    // speed) wobbled with whatever the tick did. Aiming at a fixed
+                    // next-tick deadline keeps the cadence steady; a long overrun
+                    // (system stall, suspend) resyncs instead of firing a burst.
+                    long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                    long intervalTicks = System.Diagnostics.Stopwatch.Frequency /
+                        Math.Max(1, active ? PollHz : 62);
+                    nextDeadline += intervalTicks;
+                    long remaining = nextDeadline - now;
+                    if (remaining < -intervalTicks * 2)
+                    {
+                        // Overran by more than two ticks (system stall, suspend, a
+                        // slow device read): resync to now instead of firing a
+                        // burst of catch-up ticks.
+                        nextDeadline = now;
+                    }
+                    else if (remaining > 0)
+                    {
+                        int sleepMs = (int)(remaining * 1000 / System.Diagnostics.Stopwatch.Frequency);
+                        if (sleepMs > 0)
+                        {
+                            System.Threading.Thread.Sleep(sleepMs);
+                        }
+
+                        // Sub-millisecond remainder: a very short spin so the tick
+                        // lands on the deadline instead of up to a millisecond late.
+                        long left = nextDeadline - System.Diagnostics.Stopwatch.GetTimestamp();
+                        if (active && left > 0 && left < System.Diagnostics.Stopwatch.Frequency / 1000)
+                        {
+                            System.Threading.SpinWait spin = new(64);
+                            while (System.Diagnostics.Stopwatch.GetTimestamp() < nextDeadline && !_stop)
+                            {
+                                spin.SpinOnce();
+                            }
+                        }
+                    }
+
+                    TrackPacing(active, intervalTicks);
                 }
             }
             finally
@@ -92,6 +161,71 @@ namespace GamepadKeyboard.Input
                     try { Native.NativeMethods.TimeEndPeriod(1); } catch { }
                 }
             }
+        }
+
+        // ── Pacing diagnostics ────────────────────────────────────────────────
+        // A cursor that "sometimes lags" is almost always the polling cadence, so
+        // the loop measures itself: the observed rate, the longest gap and how many
+        // ticks missed their deadline. Reported by the tray diagnostics and by the
+        // unfocused probe line in crash.log.
+        private readonly long _pollStartTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+        private long _pollTicks;
+        private long _pollLateTicks;
+        private long _lastPollTimestamp;
+        private double _pollMaxGapMs;
+
+        private void TrackPacing(bool active, long intervalTicks)
+        {
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            _pollTicks++;
+            if (_lastPollTimestamp != 0)
+            {
+                double gapMs = (now - _lastPollTimestamp) * 1000.0 /
+                    System.Diagnostics.Stopwatch.Frequency;
+                if (gapMs > _pollMaxGapMs)
+                {
+                    _pollMaxGapMs = gapMs;
+                }
+                double intervalMs = intervalTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                if (active && gapMs > Math.Max(2.0, intervalMs * 2.0))
+                {
+                    _pollLateTicks++;
+                }
+            }
+            _lastPollTimestamp = now;
+        }
+
+        private string PacingTrace()
+        {
+            double elapsedSeconds = (System.Diagnostics.Stopwatch.GetTimestamp() - _pollStartTimestamp) /
+                (double)System.Diagnostics.Stopwatch.Frequency;
+            double hertz = elapsedSeconds > 0.5 ? _pollTicks / elapsedSeconds : 0;
+            return "pacing[hz=" + hertz.ToString("0") +
+                   " maxgap=" + _pollMaxGapMs.ToString("0.0") + "ms" +
+                   " lateTicks=" + _pollLateTicks +
+                   " targetHz=" + PollHz + "]";
+        }
+
+        /// <summary>
+        /// Windows 11 puts a background process (no visible window — exactly our
+        /// state while another app owns the screen, and in Mouse mode where the
+        /// overlay is hidden on purpose) into EcoQoS and starts ignoring its timer
+        /// resolution request: 4 ms sleeps come back as 15.6 ms and the pointer
+        /// stutters. The documented opt-out is SetProcessInformation with
+        /// ProcessPowerThrottling and StateMask 0 for both execution-speed and
+        /// timer-resolution throttling. Best effort: fails harmlessly on Windows 10.
+        /// </summary>
+        private static int _powerThrottleOptOut;
+
+        private static void ApplySchedulingForActiveInput()
+        {
+            if (System.Threading.Interlocked.Exchange(ref _powerThrottleOptOut, 1) != 0)
+            {
+                return;
+            }
+            bool disabled = Native.NativeMethods.DisablePowerThrottling();
+            App.Log("power throttling: opt-out " +
+                    (disabled ? "applied (EcoQoS + timer-resolution ignoring off)" : "NOT applied (Windows 10?)"));
         }
 
         /// <summary>Optional mode probe (true = mouse mode) for the per-mode stick deadzone.</summary>
@@ -163,8 +297,12 @@ namespace GamepadKeyboard.Input
                 // (HidHide, Steam Input, DS4Windows) are visible ONLY via XInput.
                 // No latch: a transient glitch can never park one source for the
                 // whole session.
-                foreach (var raw in raws)
+                // Indexed walks: a foreach over the WinRT IReadOnlyList allocates a
+                // fresh enumerator on every one of the 250 ticks per second, which
+                // is pure Gen0 traffic on the hot path.
+                for (int rawIndex = 0; rawIndex < raws.Count; rawIndex++)
                 {
+                    var raw = raws[rawIndex];
                     try
                     {
                         GamepadSnapshot snap;
@@ -217,7 +355,7 @@ namespace GamepadKeyboard.Input
                         if (xiErr != 0) { _xiReadFails++; continue; }
                         if (!snap.AnyInput) { _xiOkIdle++; continue; }
                         chosen = snap;
-                        chosenName = "XInput slot " + i;
+                        chosenName = XInputSlotNames[i];
                         inputSource = "XInput";
                         foundIdle = sourceSelected = true;
                         if (_loggedExtras.Add("xinput-slot" + i))
@@ -243,6 +381,47 @@ namespace GamepadKeyboard.Input
                         sourceSelected = true;
                     }
                 }
+
+                // ── Stick center recalibration ────────────────────────────────
+                // A pad that was just plugged in, woken up, re-enabled or reached
+                // through another input path can rest off-center; without this the
+                // raw offset reads as input and the Mouse mode cursor keeps drifting.
+                bool devicePresent = sourceSelected || foundIdle;
+                if (inputEnabled && devicePresent)
+                {
+                    if (_deviceAbsent)
+                    {
+                        _deviceAbsent = false;
+                        _stickCenter.RequestRecenter("pad appeared");
+                    }
+                    else if (!_lastInputEnabled)
+                    {
+                        _stickCenter.RequestRecenter("input enabled");
+                    }
+                    else if (sourceSelected && !SameDevice(inputSource, chosenName))
+                    {
+                        _stickCenter.RequestRecenter("input source " + inputSource + " (" + chosenName + ")");
+                    }
+                    if (sourceSelected)
+                    {
+                        _lastDeviceSource = inputSource;
+                        _lastDeviceName = chosenName;
+                    }
+                    chosen = _stickCenter.Apply(chosen, capture: true);
+                }
+                else
+                {
+                    // No pad, or input disabled: the stored bias belongs to no live
+                    // device, so the next activation measures a fresh center.
+                    _stickCenter.Reset();
+                    _deviceAbsent = !devicePresent;
+                    if (!devicePresent)
+                    {
+                        _lastDeviceSource = "";
+                        _lastDeviceName = "";
+                    }
+                }
+                _lastInputEnabled = inputEnabled;
 
                 if (sourceSelected)
                 {
@@ -292,6 +471,12 @@ namespace GamepadKeyboard.Input
                 LogPollError("poll failed", ex);
             }
         }
+
+        /// <summary>True when the snapshot's source and pad name match the last
+        /// tick that had a selected source (no string allocation per tick).</summary>
+        private bool SameDevice(string source, string name) =>
+            string.Equals(_lastDeviceSource, source, StringComparison.Ordinal) &&
+            string.Equals(_lastDeviceName, name, StringComparison.Ordinal);
 
         /// <summary>
         /// Last-resort reading through the winmm joystick layer — the SAME stack as
@@ -480,8 +665,9 @@ namespace GamepadKeyboard.Input
             if (raws.Count > 0)
             {
                 var parts = new List<string>();
-                foreach (var raw in raws)
+                for (int rawIndex = 0; rawIndex < raws.Count; rawIndex++)
                 {
+                    var raw = raws[rawIndex];
                     try
                     {
                         var buffers = ReadRaw(raw);
@@ -566,7 +752,8 @@ namespace GamepadKeyboard.Input
                    " idle=" + _ticksIdleCarried + " none=" + _ticksNoSource +
                    "] xread[tries=" + _xiAttempts + " fail=" + _xiReadFails +
                    " okIdle=" + _xiOkIdle + " lastErr[" + errs + "]]" +
-                   " legacyread[tries=" + _legacyReads + " fail=" + _legacyReadFails + "]";
+                   " legacyread[tries=" + _legacyReads + " fail=" + _legacyReadFails + "]" +
+                   " " + PacingTrace();
         }
 
         private void LogPollError(string context, Exception ex)
@@ -675,6 +862,12 @@ namespace GamepadKeyboard.Input
             _legacyDevice = null;
             _lastLegacySnapshot = default;
             _lastLegacyScan = DateTime.MinValue;
+            // Device caches are rebuilt after a controller list change or a HidHide
+            // claim/release: the pad that comes back may rest anywhere, so measure
+            // its center again before trusting the sticks.
+            _stickCenter.RequestRecenter("device caches reset");
+            _lastDeviceSource = "";
+            _lastDeviceName = "";
             // The WGI-vs-XInput source choice is made fresh on every poll tick —
             // device-list churn can never strand a previously chosen source.
         }
@@ -774,6 +967,8 @@ namespace GamepadKeyboard.Input
             lines.Add("XInput available: " + Native.XInput.Available +
                       (_lastActivePad.StartsWith("XInput") ? " (IN USE — WGI reads idle)" : ""));
             lines.Add("last snapshot: " + _last.Summary);
+            lines.Add(_stickCenter.Describe());
+            lines.Add(PacingTrace());
             return lines.ToArray();
         }
 
@@ -1183,6 +1378,14 @@ namespace GamepadKeyboard.Input
                 dUp, dDown, dLeft, dRight,
                 view, menu, lt, rt, home);
         }
+
+        /// <summary>Copy of this snapshot with the four stick axes replaced — used by
+        /// the stick-center calibration to apply its bias to a reading.</summary>
+        internal GamepadSnapshot WithSticks(double lx, double ly, double rx, double ry) =>
+            new(lx, ly, rx, ry,
+                A, B, X, Y, LB, RB, LS, RS,
+                DUp, DDown, DLeft, DRight, View, Menu,
+                LeftTrigger, RightTrigger, Home);
 
         public bool Equals(GamepadSnapshot other) =>
             LX == other.LX && LY == other.LY && RX == other.RX && RY == other.RY &&

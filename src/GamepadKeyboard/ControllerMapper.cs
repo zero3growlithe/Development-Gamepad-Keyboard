@@ -22,6 +22,22 @@ namespace GamepadKeyboard
         private GamepadSnapshot _lastProcessed;                    // last snapshot Process() consumed
         private double _lastMouseDx, _lastMouseDy;                 // last cursor deltas sent (mouse mode)
 
+        // ── Pointer pacing (Mouse mode) ────────────────────────────────────────
+        // The per-tick cursor delta used to be moveX * speed, i.e. the pointer
+        // speed was the stick deflection times however many ticks the poll loop
+        // managed to run. A late tick (GC, a busy CPU, Windows' timer coalescing)
+        // therefore *lost* motion and the cursor crawled for a moment. The delta is
+        // now normalised by the measured tick interval — the tuned average speed is
+        // unchanged, only the stalls are compensated — and the fractional pixel is
+        // carried over so slow deflections do not round away to zero.
+        private readonly Stopwatch _mouseClock = Stopwatch.StartNew();
+        private bool _mouseTickInitialized;
+        private double _lastMouseTickSeconds;
+        private double _mouseTickIntervalAverage;
+        private double _mouseRemainderX, _mouseRemainderY;
+        private const double MousePacingMinScale = 0.25;
+        private const double MousePacingMaxScale = 3.0;
+
         /// <summary>One-line mapper state for the unfocused probe: proves whether
         /// analog values reach the mapper and what movement it computed.</summary>
         public string MapperTrace()
@@ -53,7 +69,26 @@ namespace GamepadKeyboard
         /// for game bridging (mode plumbing only today — feature lands next).</summary>
         public enum MapperMode { Keyboard, Mouse, DirectInput }
 
-        public MapperMode Mode { get; set; }
+        private MapperMode _mode;
+
+        public MapperMode Mode
+        {
+            get => _mode;
+            set
+            {
+                if (_mode == value)
+                {
+                    return;
+                }
+                _mode = value;
+                // The pointer pacing state belongs to one uninterrupted run of
+                // Mouse mode: a stale timestamp would turn the first tick after a
+                // mode switch into a jump.
+                _mouseTickInitialized = false;
+                _mouseRemainderX = 0;
+                _mouseRemainderY = 0;
+            }
+        }
 
         /// <summary>True for every mode that HIDES the keyboard overlay and uses
         /// the mouse-mode deadzone (Mouse and DirectInput both qualify).</summary>
@@ -67,6 +102,9 @@ namespace GamepadKeyboard
             if (InputEnabled == enabled) return;
             App.Log("input enabled -> " + enabled);
             InputEnabled = enabled;
+            _mouseTickInitialized = false;
+            _mouseRemainderX = 0;
+            _mouseRemainderY = 0;
             if (!enabled) ReleaseAllModifiers();
             InputEnabledChanged?.Invoke(enabled);
             Notification?.Invoke(enabled ? "Input ENABLED — gamepad controls the PC"
@@ -281,10 +319,26 @@ namespace GamepadKeyboard
                 ref leftX, ref leftY, ref rightX, ref rightY,
                 out double moveX, out double moveY, out double scrollX, out double scrollY);
 
-            int dx = (int)Math.Round(moveX * speed);
-            int dy = (int)Math.Round(moveY * speed);
+            // ── pointer pacing ────────────────────────────────────────────────
+            // Normalise the delta by the tick interval measured against its own
+            // running average: a steady loop keeps exactly the tuned speed, a late
+            // tick (GC, busy CPU, Windows' timer coalescing) gets proportionally
+            // more motion instead of dropping it, and the fractional pixel is
+            // carried over so slow deflections still move the cursor.
+            double scale = UpdateMousePacing();
+            double scaleSpeed = speed * scale;
+            _mouseRemainderX += moveX * scaleSpeed;
+            _mouseRemainderY += moveY * scaleSpeed;
+            int dx = (int)Math.Round(_mouseRemainderX);
+            int dy = (int)Math.Round(_mouseRemainderY);
+            _mouseRemainderX -= dx;
+            _mouseRemainderY -= dy;
             _lastMouseDx = dx; _lastMouseDy = dy;
-            if (dx != 0 || dy != 0) _sender.MouseMove(dx, dy);
+            if (dx != 0 || dy != 0)
+            {
+                _sender.MouseMove(dx, dy);
+            }
+
             int vertical = (int)Math.Round(scrollY * 120 * st.ScrollSpeed / 3.0);
             int horizontal = (int)Math.Round(scrollX * 120 * st.ScrollSpeed / 3.0);
             if (vertical != 0) SendVerticalScroll(vertical);
@@ -294,6 +348,38 @@ namespace GamepadKeyboard
             if (!InputEnabled || !MouseMode) { FinishComboFrame(s); return; }
             DispatchSingleBindings(profile.Bindings, s, keyboardMode: false);
             FinishComboFrame(s);
+        }
+
+        /// <summary>
+        /// Returns the factor the pointer delta is scaled by: the measured tick
+        /// interval divided by its own running average, clamped so a long stall
+        /// cannot fling the cursor across the screen. Steady state = 1.0, so the
+        /// configured MouseSpeed keeps the exact speed the user tuned.
+        /// </summary>
+        private double UpdateMousePacing()
+        {
+            double now = _mouseClock.Elapsed.TotalSeconds;
+            if (!_mouseTickInitialized)
+            {
+                _mouseTickInitialized = true;
+                _lastMouseTickSeconds = now;
+                return 1.0;
+            }
+
+            double delta = Math.Clamp(now - _lastMouseTickSeconds, 0, 0.25);
+            _lastMouseTickSeconds = now;
+            if (delta <= 0)
+            {
+                return 1.0;
+            }
+            _mouseTickIntervalAverage = _mouseTickIntervalAverage <= 0
+                ? delta
+                : _mouseTickIntervalAverage + (delta - _mouseTickIntervalAverage) * 0.02;
+            if (_mouseTickIntervalAverage <= 0)
+            {
+                return 1.0;
+            }
+            return Math.Clamp(delta / _mouseTickIntervalAverage, MousePacingMinScale, MousePacingMaxScale);
         }
 
         // ── Key Maps mode (DirectInput) ───────────────────────────────────────

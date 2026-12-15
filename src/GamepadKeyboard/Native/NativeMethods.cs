@@ -157,6 +157,64 @@ namespace GamepadKeyboard.Native
         [DllImport("winmm.dll")]
         public static extern uint TimeEndPeriod(uint ms);
 
+        // ── Power throttling (EcoQoS) opt-out ───────────────────────────────────
+        // Windows 11 classifies a process with no visible window (our state in
+        // Mouse mode — the overlay is hidden on purpose — and whenever another app
+        // covers us) as background work: it drops the CPU into EcoQoS and stops
+        // honouring the process' timer resolution request, so a 4 ms poll sleep
+        // comes back as 15.6 ms and the pointer visibly stutters. Setting both
+        // policies to StateMask 0 pins the process out of both behaviours. Older
+        // Windows rejects the call (ERROR_INVALID_PARAMETER) — harmless, the
+        // default behaviour is what it was before.
+        private const int ProcessPowerThrottlingClass = 4;   // PROCESS_INFORMATION_CLASS.ProcessPowerThrottling
+        private const uint PowerThrottlingCurrentVersion = 1;
+        private const uint PowerThrottlingExecutionSpeed = 0x1;        // EcoQoS / efficiency mode
+        private const uint PowerThrottlingIgnoreTimerResolution = 0x4; // Win11: ignore timeBeginPeriod
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ProcessPowerThrottlingState
+        {
+            public uint Version;
+            public uint ControlMask;
+            public uint StateMask;
+        }
+
+        [DllImport("kernel32.dll", EntryPoint = "SetProcessInformation", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetProcessInformation(
+            IntPtr process, int informationClass, ref ProcessPowerThrottlingState state, uint size);
+
+        [DllImport("kernel32.dll", EntryPoint = "GetCurrentProcess")]
+        private static extern IntPtr GetCurrentProcessHandle();
+
+        /// <summary>Opts this process out of execution-speed (EcoQoS) throttling and
+        /// of timer-resolution ignoring. Returns false when the OS refuses the call
+        /// (Windows 10 and older), never throws.</summary>
+        public static bool DisablePowerThrottling()
+        {
+            try
+            {
+                ProcessPowerThrottlingState state = new()
+                {
+                    Version = PowerThrottlingCurrentVersion,
+                    // One call with both bits: setting the two policies separately
+                    // makes the second call undo the first.
+                    ControlMask = PowerThrottlingExecutionSpeed | PowerThrottlingIgnoreTimerResolution,
+                    StateMask = 0
+                };
+                return SetProcessInformation(GetCurrentProcessHandle(), ProcessPowerThrottlingClass,
+                    ref state, (uint)Marshal.SizeOf<ProcessPowerThrottlingState>());
+            }
+            catch (DllNotFoundException)
+            {
+                return false;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return false;
+            }
+        }
+
         // ── Keyboard repeat (OS settings) ───────────────────────────────────────
         private const int SpiGetKeyboardDelay = 0x0016;   // 0..3 → 250..1000 ms (steps of 250)
         private const int SpiGetKeyboardSpeed = 0x000A;   // 0..31 → ~2..30 chars/second

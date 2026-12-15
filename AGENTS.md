@@ -331,6 +331,44 @@ console closes on exit and flashing output reads as a crashed uninstaller.
 Removing the driver needs a reboot to unload it; the app falls back to
 SendInput on its own once the toggle is off.
 
+## Stick center recalibration + pointer pacing (2026-12-15)
+
+Field report: "after a pad reconnects (XInput) the right stick keeps an offset that
+drags the Mouse mode cursor" and "the cursor is sometimes laggy". Two separate
+mechanisms, both now fixed in the poll layer — do not regress them:
+
+- **Stick center** (`Input/StickCenter.cs`, wired in `GamepadService.Poll`): a
+  resting offset above the 0.1 deadzone IS input. The tracker re-measures the
+  resting value on every reactivation (pad appeared = no device→device tick,
+  `inputEnabled` false→true, `sourceSelected` source+name change, `ClearDeviceCaches`)
+  and subtracts it. Capture guards: aborted while any button/trigger is down or any
+  axis is past `CaptureCeiling` (0.55), needs `CaptureMinFrames` (8) consecutive
+  stable frames (spread ≤ 0.08), gives up after `CaptureMaxFrames` instead of
+  latching a moving value. Bias lives in the **pre-deadzone domain**
+  (`Undeadzone` → subtract → `Deadzone`) so the deadzone keeps its width at the new
+  center; applying it to the already-compressed snapshot value would widen the
+  deadzone by the offset. Never build a per-tick device key string
+  (`SameDevice` compares cached `_lastDeviceSource/_lastDeviceName`), and
+  `XInputSlotNames` is a static table — `"XInput slot " + i` allocated every tick.
+- **Pacing / lag** (`GamepadService.PollLoop` + `ControllerMapper.ProcessMouse`):
+  - the loop paces on a fixed deadline and resyncs on a >2-tick overrun; sleeping
+    `interval` after the work made a 4 ms tick take 6–9 ms;
+  - the poll thread is AboveNormal while input is enabled (Normal while disabled),
+    and the process opts out of Windows 11 power throttling via
+    `NativeMethods.DisablePowerThrottling()` (`SetProcessInformation`,
+    `ProcessPowerThrottling` class 4, ControlMask = EXECUTION_SPEED(0x1) |
+    IGNORE_TIMER_RESOLUTION(0x4), **StateMask = 0**; both bits in ONE call — two
+    calls undo each other). This is the big one: with no visible window (Mouse mode
+    hides the overlay on purpose) Windows ignores `timeBeginPeriod(1)`, Sleep(4)
+    becomes 15.6 ms and the loop drops to ~64 Hz;
+  - mouse deltas are scaled by the measured tick interval over its own EMA (so the
+    tuned `MouseSpeed` average is unchanged, late ticks are compensated) and the
+    fractional pixel is accumulated. Clamp [0.25, 3.0]; pacing state resets on
+    `Mode` change and on `SetInputEnabled`;
+  - `TrackPacing`/`PacingTrace` feed `pacing[hz=… maxgap=…ms lateTicks=… targetHz=…]`
+    into `OutcomeTrace()` and the tray Diagnostics — that line is how the next lag
+    report gets answered instead of guessed at.
+
 ## Tooling: turning the GameInput service off (2026-12-01)
 
 `Tools/GameInputServices.ps1` - `-Action Disable | Enable | Status`, optional `-IncludeXboxGip`,

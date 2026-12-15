@@ -36,6 +36,70 @@ Two operating **modes**:
 3. Use Y / Menu to switch between keyboard and mouse mode.
 4. **Disable** — press **Select/View** (Sony: Create), or uncheck "Input enabled" in tray. All GUI hides instantly; held modifiers and mouse buttons are force-released, so nothing sticks while you switch to a game.
 
+### Analog stick center (auto-recalibration)
+
+Some pads report their sticks off-center after they reconnect, wake up or are
+switched off by holding the Home button: the resting value is not zero but a
+small constant. With the deadzone at 0.1 such an offset still counts as input,
+so in Mouse mode the cursor keeps drifting on its own.
+
+The app therefore re-measures where the sticks rest every time input is
+**reactivated** — the pad appears (plugged in, reconnected, woken up), input is
+enabled again, or the input source changes (XInput ↔ Windows.Gaming.Input) — and
+subtracts that offset, so the mapping always starts from center. The measurement
+only accepts readings taken while the pads are literally at rest (no button or
+trigger down, no stick pushed past ~55 %, stable across ~8 consecutive polls), so
+a stick held during a reconnect can never be mistaken for the new center. A
+capture that cannot find a stable resting window is abandoned instead of latching
+something wrong.
+
+`crash.log` shows each measurement:
+
+```
+stick center: recalibrated (pad appeared) from 12 frames -> stick center bias[LX=+0.000 LY=-0.004 RX=+0.156 RY=+0.002]
+```
+
+The tray **Diagnostics…** window shows the current bias (`stick center bias[…]`).
+
+### Pointer pacing and lag diagnostics
+
+The per-tick cursor delta is scaled by the measured poll interval against its own
+running average, and the fractional pixel is carried over:
+
+- a steady 250 Hz loop keeps exactly the configured **Mouse speed**,
+- a late tick (GC, busy CPU, another app hogging the core) gets proportionally
+  more motion instead of silently dropping it — no more "the cursor suddenly
+  crawls for a moment",
+- slow deflections still move the cursor instead of rounding to zero.
+
+Because "sometimes laggy" is nearly always the polling cadence, the poll loop
+also:
+
+- paces itself on a fixed deadline (sleeping *after* the work drifted the tick
+  from 4 ms to 6–9 ms),
+- opts the process out of Windows 11 power throttling (`SetProcessInformation` /
+  `ProcessPowerThrottling`, both execution-speed and timer-resolution policies).
+  Without that, Windows treats this app as background work whenever it has no
+  visible window — which is exactly the state in Mouse mode — and starts ignoring
+  the 1 ms timer resolution request, turning a 4 ms sleep into 15.6 ms (the poll
+  loop drops to ~64 Hz and the pointer visibly stutters),
+- runs its thread at AboveNormal priority while input is enabled (Normal while
+  disabled, so it never competes with a game for the pad).
+
+Both the tray **Diagnostics…** window and the unfocused probe lines in `crash.log`
+carry the measured cadence:
+
+```
+pacing[hz=249 maxgap=9.4ms lateTicks=2 targetHz=250]
+```
+
+`hz` is the real poll rate since launch, `maxgap` the longest gap between two
+ticks, `lateTicks` how many ticks missed their deadline by more than 2×. A healthy
+session with input enabled shows ~250 Hz, a few ms max gap and almost no late
+ticks; if a report says otherwise, the log line right next to it (`power
+throttling: opt-out applied|NOT applied`) says whether the OS accepted the
+timer-resolution opt-out.
+
 ### Y / B mode switching
 
 - In mouse mode, **Y opens the keyboard** (and switches to keyboard mode).
