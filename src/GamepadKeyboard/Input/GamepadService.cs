@@ -143,10 +143,9 @@ namespace GamepadKeyboard.Input
                         long left = nextDeadline - System.Diagnostics.Stopwatch.GetTimestamp();
                         if (active && left > 0 && left < System.Diagnostics.Stopwatch.Frequency / 1000)
                         {
-                            System.Threading.SpinWait spin = new(64);
                             while (System.Diagnostics.Stopwatch.GetTimestamp() < nextDeadline && !_stop)
                             {
-                                spin.SpinOnce();
+                                System.Threading.Thread.SpinWait(64);
                             }
                         }
                     }
