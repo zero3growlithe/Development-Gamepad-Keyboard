@@ -2,14 +2,17 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace GamepadKeyboard.Util
 {
     /// <summary>
     /// Autostart ("Run on Windows startup") and elevation helpers.
     /// Autostart uses the Startup shell folder (no registry), elevation uses
-    /// ShellExecute "runas" verb. Admin-launch persistence uses Task Scheduler
-    /// (schtasks) so no UAC prompt appears on every login.
+    /// ShellExecute "runas" verb. Admin-launch persistence uses a Task Scheduler
+    /// logon task registered through the ScheduledTasks module, so no UAC prompt
+    /// appears on every login and the task is allowed to start on battery and run
+    /// without a time limit.
     /// </summary>
     public static class LaunchUtil
     {
@@ -126,7 +129,7 @@ namespace GamepadKeyboard.Util
             {
                 if (enabled)
                 {
-                    Run($"schtasks /Create /F /RL HIGHEST /SC ONLOGON /TN \"{TaskName}\" /TR \"\\\"{exe}\\\"\"");
+                    RegisterAdminStartupTask(exe);
                 }
                 else
                 {
@@ -134,6 +137,64 @@ namespace GamepadKeyboard.Util
                 }
             }
             catch { }
+        }
+
+        /// <summary>
+        /// Registers the logon task through the ScheduledTasks module. schtasks.exe cannot clear the
+        /// two settings Windows defaults a brand new task to - "start the task only if the computer
+        /// is on AC power" and "stop the task if it runs longer than three days" - and both are wrong
+        /// for something that has to start on a laptop running on battery and stay up all day.
+        /// </summary>
+        private static void RegisterAdminStartupTask(string exe)
+        {
+            string directory = Path.GetDirectoryName(exe) ?? string.Empty;
+            StringBuilder script = new StringBuilder();
+            script.Append("$ErrorActionPreference='Stop';");
+            script.Append("$user=\"$env:USERDOMAIN\\$env:USERNAME\";");
+            script.Append("$action=New-ScheduledTaskAction -Execute '").Append(EscapeQuotes(exe));
+            script.Append("' -WorkingDirectory '").Append(EscapeQuotes(directory)).Append("';");
+            script.Append("$trigger=New-ScheduledTaskTrigger -AtLogOn -User $user;");
+            script.Append("$principal=New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest;");
+            script.Append("$settings=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries ");
+            script.Append("-ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew;");
+            script.Append("Register-ScheduledTask -TaskName '").Append(TaskName);
+            script.Append("' -Action $action -Trigger $trigger -Principal $principal -Settings $settings ");
+            script.Append("-Description 'Development Gamepad Keyboard' -Force | Out-Null;");
+
+            // -EncodedCommand takes UTF-16LE base64, so quotes, spaces and backslashes in the paths
+            // never travel through a command line.
+            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script.ToString()));
+            RunProcess("powershell.exe",
+                new string[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded },
+                30000);
+        }
+
+        private static string EscapeQuotes(string value)
+        {
+            // Inside a PowerShell single-quoted string only the single quote needs doubling.
+            return (value ?? string.Empty).Replace("'", "''");
+        }
+
+        private static (string output, int exitCode) RunProcess(string fileName, string[] arguments, int timeoutMilliseconds)
+        {
+            ProcessStartInfo startInfo = new ProcessStartInfo(fileName);
+            startInfo.UseShellExecute = false;
+            startInfo.CreateNoWindow = true;
+            startInfo.RedirectStandardOutput = true;
+            startInfo.RedirectStandardError = true;
+            foreach (string argument in arguments)
+            {
+                startInfo.ArgumentList.Add(argument);
+            }
+            using Process? process = Process.Start(startInfo);
+            if (process == null)
+            {
+                return (string.Empty, -1);
+            }
+            // Drain both pipes before waiting: a full stderr buffer deadlocks WaitForExit.
+            string output = process.StandardOutput.ReadToEnd() + process.StandardError.ReadToEnd();
+            process.WaitForExit(timeoutMilliseconds);
+            return (output, process.ExitCode);
         }
 
         public static bool AdminStartupExists()
